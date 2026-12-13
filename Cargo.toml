@@ -1,0 +1,21 @@
+[package]
+name = "unmatte"
+version = "0.1.0"
+edition = "2021"
+description = "Cut a flat-colour background out of an image with clean anti-aliased edges: flood select, grow, Color to Alpha"
+license = "MIT"
+repository = "https://github.com/greymd/unmatte"
+readme = "README.md"
+keywords = ["image", "transparency", "background-removal", "color-to-alpha", "cli"]
+categories = ["command-line-utilities", "multimedia::images"]
+exclude = ["docs/", ".github/"]
+
+[dependencies]
+png = "0.17"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1
