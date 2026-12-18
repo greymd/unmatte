@@ -4,14 +4,17 @@ use std::{
     collections::VecDeque,
     env,
     fs::File,
-    io::{BufReader, BufWriter},
+    io::{BufReader, BufWriter, Read, Write},
     process::exit,
 };
+
+mod gui;
 
 const USAGE: &str = "\
 unmatte: cut a flat-colour background out of a PNG with clean anti-aliased edges
 
 Usage: unmatte <in.png> <out.png> --seed X,Y [--seed X,Y ...] [options]
+       unmatte --gui [--port N]
 
 Options:
   --seed X,Y                  Flood-fill start point in pixels, origin top-left (repeatable)
@@ -24,6 +27,8 @@ Options:
   --opacity-threshold N       Colour distance (0-255) at or above which a pixel stays fully opaque [default: 255]
   --preview FILE              Also write the result flattened onto a solid colour, for inspection
   --preview-bg RRGGBB         Colour used by --preview [default: ff00ff]
+  --gui                       Serve a click-to-remove web UI on 127.0.0.1 instead of processing a file
+  --port N                    Port for --gui [default: 8686]
   -h, --help                  Show this help
   -V, --version               Show version
 
@@ -179,13 +184,13 @@ fn fail(code: i32, msg: &str) -> ! {
     exit(code)
 }
 
-fn load(path: &str) -> (usize, usize, Vec<u8>) {
-    let err = |e: &dyn std::fmt::Display| -> ! { fail(1, &format!("{path}: {e}")) };
-    let mut d = png::Decoder::new(BufReader::new(File::open(path).unwrap_or_else(|e| err(&e))));
+fn decode(r: impl Read) -> Result<(usize, usize, Vec<u8>), String> {
+    let err = |e: png::DecodingError| e.to_string();
+    let mut d = png::Decoder::new(r);
     d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut r = d.read_info().unwrap_or_else(|e| err(&e));
+    let mut r = d.read_info().map_err(err)?;
     let mut buf = vec![0; r.output_buffer_size()];
-    let info = r.next_frame(&mut buf).unwrap_or_else(|e| err(&e));
+    let info = r.next_frame(&mut buf).map_err(err)?;
     let src = &buf[..info.buffer_size()];
     let mut rgba = Vec::with_capacity(info.width as usize * info.height as usize * 4);
     match info.color_type {
@@ -193,19 +198,86 @@ fn load(path: &str) -> (usize, usize, Vec<u8>) {
         png::ColorType::Rgb => src.chunks(3).for_each(|p| rgba.extend_from_slice(&[p[0], p[1], p[2], 255])),
         png::ColorType::Grayscale => src.iter().for_each(|&g| rgba.extend_from_slice(&[g, g, g, 255])),
         png::ColorType::GrayscaleAlpha => src.chunks(2).for_each(|p| rgba.extend_from_slice(&[p[0], p[0], p[0], p[1]])),
-        png::ColorType::Indexed => err(&"unsupported indexed PNG"),
+        png::ColorType::Indexed => return Err("unsupported indexed PNG".into()),
     }
-    (info.width as usize, info.height as usize, rgba)
+    Ok((info.width as usize, info.height as usize, rgba))
+}
+
+fn encode(out: impl Write, w: usize, h: usize, data: &[u8], color: png::ColorType) -> Result<(), String> {
+    let err = |e: png::EncodingError| e.to_string();
+    let mut e = png::Encoder::new(out, w as u32, h as u32);
+    e.set_color(color);
+    e.set_depth(png::BitDepth::Eight);
+    let mut wr = e.write_header().map_err(err)?;
+    wr.write_image_data(data).map_err(err)?;
+    wr.finish().map_err(err)
+}
+
+fn load(path: &str) -> (usize, usize, Vec<u8>) {
+    let r = File::open(path).map_err(|e| e.to_string()).and_then(|f| decode(BufReader::new(f)));
+    r.unwrap_or_else(|e| fail(1, &format!("{path}: {e}")))
 }
 
 fn save(path: &str, w: usize, h: usize, data: &[u8], color: png::ColorType) {
-    let err = |e: &dyn std::fmt::Display| -> ! { fail(1, &format!("{path}: {e}")) };
-    let mut e = png::Encoder::new(BufWriter::new(File::create(path).unwrap_or_else(|e| err(&e))), w as u32, h as u32);
-    e.set_color(color);
-    e.set_depth(png::BitDepth::Eight);
-    let mut wr = e.write_header().unwrap_or_else(|e| err(&e));
-    wr.write_image_data(data).unwrap_or_else(|e| err(&e));
-    wr.finish().unwrap_or_else(|e| err(&e));
+    let r = File::create(path).map_err(|e| e.to_string()).and_then(|f| encode(BufWriter::new(f), w, h, data, color));
+    r.unwrap_or_else(|e| fail(1, &format!("{path}: {e}")))
+}
+
+struct Opts {
+    threshold: i32,
+    grow: i64,
+    tt: i32,
+    ot: i32,
+    color: Option<Rgb>,
+    diagonal: bool,
+    classic: bool,
+}
+
+struct Stats {
+    bg: Rgb,
+    flooded: usize,
+    selected: usize,
+    cleared: usize,
+}
+
+/// The whole operation on an RGBA buffer, in place: select from the seeds, grow, Color to Alpha.
+fn unmatte(px: &mut [u8], w: usize, h: usize, seeds: &[(usize, usize)], o: &Opts) -> Result<Stats, String> {
+    for &(x, y) in seeds {
+        if x >= w || y >= h {
+            return Err(format!("seed {x},{y} is outside the {w}x{h} image"));
+        }
+    }
+    let first = (seeds[0].1 * w + seeds[0].0) * 4;
+    let bg = o.color.unwrap_or([px[first], px[first + 1], px[first + 2]]);
+
+    let mut sel = select(px, w, h, seeds, bg, o.threshold, o.diagonal);
+    let flooded = sel.iter().filter(|&&s| s).count();
+    if flooded == 0 {
+        return Err("no seed pixel matches the background colour within --threshold; nothing selected".into());
+    }
+    let flood = sel.clone();
+    grow(&mut sel, w, h, o.grow);
+
+    let bgf = bg.map(|c| c as f64 / 255.0);
+    let (ttf, otf) = (o.tt as f64 / 255.0, o.ot as f64 / 255.0);
+    let src = px.to_vec();
+    // Edge zone: the grown selection plus the one pixel ring just outside it.
+    let mut near = flood.clone();
+    if !o.classic {
+        grow(&mut near, w, h, o.grow + 1);
+    }
+    let (mut selected, mut cleared) = (0usize, 0usize);
+    for i in (0..w * h).filter(|&i| sel[i]) {
+        // Pixels added by --grow are the anti-aliased edge: rate them against the
+        // solid foreground next to them. Flood-filled pixels are background (or
+        // noise in it) and always get the plain conversion.
+        let scale = if o.classic || flood[i] { 1.0 } else { local_peak(&src, &near, w, h, i % w, i / w, o.grow + 1, bgf, ttf, otf).max(EPS) };
+        let p = &mut px[i * 4..i * 4 + 4];
+        color_to_alpha(p, bgf, ttf, otf, scale);
+        selected += 1;
+        cleared += (p[3] == 0) as usize;
+    }
+    Ok(Stats { bg, flooded, selected, cleared })
 }
 
 fn parse_hex(s: &str) -> Option<Rgb> {
@@ -221,7 +293,7 @@ fn main() {
     let (mut pos, mut seeds) = (Vec::new(), Vec::new());
     let (mut threshold, mut grow_px, mut tt, mut ot) = (15i32, 2i64, 0i32, 255i32);
     let (mut color, mut diagonal, mut preview, mut preview_bg) = (None, false, None, [255, 0, 255]);
-    let mut classic = false;
+    let (mut classic, mut gui, mut port) = (false, false, 8686u16);
     let mut it = env::args().skip(1);
     while let Some(a) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| fail(2, &format!("{a} needs a value")));
@@ -249,6 +321,8 @@ fn main() {
             "--opacity-threshold" => ot = num(val(), 0, 255) as i32,
             "--diagonal" => diagonal = true,
             "--classic" => classic = true,
+            "--gui" => gui = true,
+            "--port" => port = num(val(), 0, 65535) as u16,
             "--color" => {
                 let v = val();
                 color = Some(parse_hex(&v).unwrap_or_else(|| bad(&v)))
@@ -262,6 +336,9 @@ fn main() {
             _ => pos.push(a),
         }
     }
+    if gui {
+        gui::serve(port)
+    }
     if pos.len() != 2 {
         fail(2, "expected <in.png> <out.png>");
     }
@@ -273,41 +350,8 @@ fn main() {
     }
 
     let (w, h, mut px) = load(&pos[0]);
-    for &(x, y) in &seeds {
-        if x >= w || y >= h {
-            fail(2, &format!("seed {x},{y} is outside the {w}x{h} image"));
-        }
-    }
-    let first = (seeds[0].1 * w + seeds[0].0) * 4;
-    let bg = color.unwrap_or([px[first], px[first + 1], px[first + 2]]);
-
-    let mut sel = select(&px, w, h, &seeds, bg, threshold, diagonal);
-    let flooded = sel.iter().filter(|&&s| s).count();
-    if flooded == 0 {
-        fail(2, "no seed pixel matches the background colour within --threshold; nothing selected");
-    }
-    let flood = sel.clone();
-    grow(&mut sel, w, h, grow_px);
-
-    let bgf = bg.map(|c| c as f64 / 255.0);
-    let (ttf, otf) = (tt as f64 / 255.0, ot as f64 / 255.0);
-    let src = px.clone();
-    // Edge zone: the grown selection plus the one pixel ring just outside it.
-    let mut near = flood.clone();
-    if !classic {
-        grow(&mut near, w, h, grow_px + 1);
-    }
-    let (mut selected, mut cleared) = (0usize, 0usize);
-    for i in (0..w * h).filter(|&i| sel[i]) {
-        // Pixels added by --grow are the anti-aliased edge: rate them against the
-        // solid foreground next to them. Flood-filled pixels are background (or
-        // noise in it) and always get the plain conversion.
-        let scale = if classic || flood[i] { 1.0 } else { local_peak(&src, &near, w, h, i % w, i / w, grow_px + 1, bgf, ttf, otf).max(EPS) };
-        let p = &mut px[i * 4..i * 4 + 4];
-        color_to_alpha(p, bgf, ttf, otf, scale);
-        selected += 1;
-        cleared += (p[3] == 0) as usize;
-    }
+    let o = Opts { threshold, grow: grow_px, tt, ot, color, diagonal, classic };
+    let Stats { bg, flooded, selected, cleared } = unmatte(&mut px, w, h, &seeds, &o).unwrap_or_else(|e| fail(2, &e));
 
     save(&pos[1], w, h, &px, png::ColorType::Rgba);
     if let Some(path) = &preview {

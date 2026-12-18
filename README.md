@@ -32,6 +32,7 @@ unmatte input.png output.png --seed 2,2
 
 ```
 Usage: unmatte <in.png> <out.png> --seed X,Y [--seed X,Y ...] [options]
+       unmatte --gui [--port N]
 
 Options:
   --seed X,Y                  Flood-fill start point in pixels, origin top-left (repeatable)
@@ -44,6 +45,8 @@ Options:
   --opacity-threshold N       Colour distance (0-255) at or above which a pixel stays fully opaque [default: 255]
   --preview FILE              Also write the result flattened onto a solid colour, for inspection
   --preview-bg RRGGBB         Colour used by --preview [default: ff00ff]
+  --gui                       Serve a click-to-remove web UI on 127.0.0.1 instead of processing a file
+  --port N                    Port for --gui [default: 8686]
 ```
 
 A one-line JSON summary is printed to stdout:
@@ -68,6 +71,28 @@ unmatte input.png output.png --seed 2,2 --seed 190,190
 | `--threshold` | Raise it if JPEG noise or a slight gradient stops the fill early. Lower it if the fill leaks into pale parts of the subject. |
 | `--preview` | Flattens the result onto magenta so leftover fringe or holes are easy to see. |
 
+## GUI
+
+For working by hand, the same binary serves a small web UI:
+
+```sh
+unmatte --gui
+```
+
+Open the printed address (`http://127.0.0.1:8686/`) in a browser, then drop, paste or open an image and click the background. Each click is one run of the same algorithm as the command line, seeded at that pixel, using the Threshold, Grow, Diagonal and Classic settings in the toolbar.
+
+| Action | Input |
+|---|---|
+| Remove background | Click it (once per enclosed region) |
+| Scroll | Mouse wheel (Shift for sideways), middle-drag, or Space + drag |
+| Zoom | Ctrl/Cmd + wheel, pinch, `+` `-`, `0` to fit, `1` for 100% |
+| Undo / Redo | Ctrl/Cmd+Z / Ctrl/Cmd+Shift+Z |
+| Save PNG | Ctrl/Cmd+S |
+
+The Backdrop menu swaps the checkerboard for a solid colour so leftover fringe is easy to see, and the status bar shows the pixel coordinates and colour under the pointer (handy for picking `--seed` values).
+
+The server listens on the loopback interface only and keeps no state; the image lives in the browser tab. PNG files are decoded and encoded by `unmatte` itself, so the result matches the command line byte for byte. Other formats (JPEG, WebP, ...) are decoded by the browser.
+
 ## How the edge is computed
 
 For every selected pixel, Color to Alpha finds the smallest alpha that could explain the pixel as "some colour blended over the background", then solves for that colour. Compositing the result back onto the original background reproduces the input.
@@ -80,7 +105,7 @@ The alpha formula follows GEGL's `gegl:color-to-alpha`, the operation behind GIM
 
 ## Limitations
 
-- PNG in, PNG out (8-bit RGBA output).
+- PNG in, PNG out (8-bit RGBA output). The GUI also opens whatever else the browser can decode.
 - The background must be a roughly uniform colour. Gradients and photographs need a different tool.
 - Colours are processed as stored (no linear-light conversion), like GIMP's default for this filter.
 
